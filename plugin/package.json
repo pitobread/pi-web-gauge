@@ -1,0 +1,17 @@
+{
+  "name": "pi-web-gauge-status",
+  "private": true,
+  "type": "module",
+  "version": "1.0.0",
+  "piWeb": {
+    "plugins": [
+      {
+        "id": "gauge-status",
+        "browserRoot": "browser",
+        "module": "browser/pi-web-plugin.js",
+        "serverModule": "server-plugin.js",
+        "machineSpecific": true
+      }
+    ]
+  }
+}

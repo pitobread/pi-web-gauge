@@ -1,0 +1,7 @@
+{
+  "name": "gauge-status",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Publishes pi-gauge metrics over the per-session event bus for the pi-web gauge-status plugin.",
+  "main": "./index.js"
+}
