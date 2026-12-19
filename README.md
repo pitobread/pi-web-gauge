@@ -34,7 +34,7 @@ selected workspace (cross-workspace sessions are rejected by the backend).
 ## Installation
 
 ```sh
-git clone https://github.com/pitobread/gauge-status.git ~/gauge-status
+git clone https://github.com/pitobread/pi-web-gauge.git ~/gauge-status
 ln -s ~/gauge-status/plugin    ~/.pi-web/plugins/gauge-status
 ln -s ~/gauge-status/extension ~/.pi/agent/extensions/gauge-status
 # restart the pi-web session daemon, reload the browser page
