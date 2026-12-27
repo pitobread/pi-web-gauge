@@ -112,6 +112,10 @@ export default function gaugeStatusFactory(pi) {
     let streaming = false;
     let lastTokens = 0;
     let lastTtftMs = null;
+    // Tool-phase tracking: while tools run (between LLM calls) nothing is
+    // streaming, so we publish a "working" frame instead of going dark.
+    const activeTools = new Map(); // toolCallId -> { name, startTs }
+    let toolKeepalive = 0;
 
     function publish(endTime, final) {
         const text = renderText(settings, lastTokens, lastTtftMs, endTime, requestStart, firstDeltaTime, final);
@@ -170,9 +174,62 @@ export default function gaugeStatusFactory(pi) {
         publish(now, true);
     });
 
+    // --- Tool-phase frames -------------------------------------------------
+    function toolFrameText() {
+        let best = null;
+        for (const tool of activeTools.values()) {
+            if (best === null || tool.startTs > best.startTs)
+                best = tool;
+        }
+        if (best === null)
+            return "";
+        const elapsed = (Date.now() - best.startTs) / 1000;
+        const glyph = settings.iconSet === "nerd" ? "\uF013" : "⚙";
+        return `[${glyph} ${best.name} ${elapsed.toFixed(1)}s]`;
+    }
+    function emitToolFrame() {
+        const emit = pi.events?.emit;
+        if (typeof emit !== "function")
+            return;
+        try {
+            emit(CHANNEL, { text: toolFrameText(), final: activeTools.size === 0, ts: Date.now() });
+        }
+        catch {
+            // Bus is best-effort.
+        }
+    }
+    function stopToolKeepalive() {
+        if (toolKeepalive !== 0) {
+            clearInterval(toolKeepalive);
+            toolKeepalive = 0;
+        }
+    }
+    pi.on("tool_execution_start", (event) => {
+        if (typeof event.toolCallId !== "string" || typeof event.toolName !== "string")
+            return;
+        activeTools.set(event.toolCallId, { name: event.toolName, startTs: Date.now() });
+        emitToolFrame();
+        if (toolKeepalive === 0)
+            toolKeepalive = setInterval(emitToolFrame, 2000);
+    });
+    pi.on("tool_execution_end", (event) => {
+        if (typeof event.toolCallId !== "string")
+            return;
+        activeTools.delete(event.toolCallId);
+        if (activeTools.size === 0) {
+            stopToolKeepalive();
+            emitToolFrame(); // empty text -> pill hides until the next LLM call
+        }
+        else {
+            emitToolFrame();
+        }
+    });
+
     function settle() {
         streaming = false;
         lastStatusUpdate = 0;
+        activeTools.clear();
+        stopToolKeepalive();
         // Explicit clear frame so the web pill hides as soon as the agent's
         // work ends (the browser also auto-hides after frame silence).
         const emit = pi.events?.emit;
