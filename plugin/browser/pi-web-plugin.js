@@ -1,29 +1,35 @@
 /**
  * gauge-status — pi-web browser plugin.
  *
- * Renders the pi-gauge pill (⚡ t/s, ⏱ TTFT) for the selected session.
+ * Renders the pi-gauge pill (⚡ t/s, ⏱ TTFT) in the status bar for whichever
+ * session is actually streaming — not just the selected one. When a subsession
+ * is active while the parent sits idle, the parent emits no frames, so the
+ * plugin subscribes to every live session row and shows the most recent frame
+ * across all of them.
  *
  * Data flow:
  *   Pi extension (per-session bus, channel "gauge-status/pill")
  *     -> server plugin (pi-session-events host capability)
  *     -> paired channel op "gauge-status.subscribe"
- *     -> this plugin (peer.openChannel in the sessionLabels context)
+ *     -> this plugin (peer.openChannel per session-list row)
  *
  * Rendering:
  *   1. Status bar: the app's `status-bar` element (Lit, open shadow root)
  *      gets a plain <span> appended to its `.bar` row; it inherits the bar
  *      styles. A MutationObserver re-attaches the span if the app removes
  *      it. Updated in place — no app re-render needed per frame.
- *   2. Sidebar: a text session-label on the selected session's row (only
- *      refreshes when the app re-renders, which happens during streaming
- *      anyway).
+ *   2. Sidebar: each session row whose session has a fresh frame shows a
+ *      text label with that session's own gauge (so you can see which
+ *      subsession is working).
  *
- * The pill auto-hides after HIDE_AFTER_MS of frame silence (backstop);
- * the extension also emits an explicit clear frame on agent_end.
+ * The pill auto-hides after HIDE_AFTER_MS of frame silence across all
+ * sessions (backstop); the extension also emits an explicit clear frame on
+ * agent_end. Channels for rows not seen for PRUNE_AFTER_MS are closed.
  */
 
 const OP_SUBSCRIBE = "gauge-status.subscribe";
 const HIDE_AFTER_MS = 5000;
+const PRUNE_AFTER_MS = 60000;
 const MAX_TEXT_LENGTH = 500;
 
 export default {
@@ -32,26 +38,39 @@ export default {
     activate(context) {
         const state = {
             disposed: false,
-            channel: null,
-            channelSessionId: null,
-            opening: false,
-            openController: null,
-            latest: null, // {text, final, ts}
+            // sessionId -> { channel, opening, controller, lastSeen }
+            channels: new Map(),
+            // sessionId -> { text, final, ts }
+            frames: new Map(),
+            hideTimer: 0,
             pillEl: null,
             pillBar: null,
             observer: null,
-            hideTimer: 0,
         };
 
-        function pillText() {
-            const frame = state.latest;
-            if (frame === null || frame.text === "")
-                return "";
-            return frame.text;
+        function freshFrame(sessionId, now) {
+            const frame = state.frames.get(sessionId);
+            if (frame === undefined)
+                return null;
+            if (frame.text === "" || now - frame.ts > HIDE_AFTER_MS)
+                return null;
+            return frame;
+        }
+
+        // Most recent fresh frame across all subscribed sessions.
+        function activeFrame(now) {
+            let best = null;
+            for (const sessionId of state.frames.keys()) {
+                const frame = freshFrame(sessionId, now);
+                if (frame !== null && (best === null || frame.ts > best.ts))
+                    best = frame;
+            }
+            return best;
         }
 
         function updatePill() {
-            const text = pillText();
+            const frame = activeFrame(Date.now());
+            const text = frame === null ? "" : frame.text;
             const el = ensurePillElement();
             if (el === null)
                 return;
@@ -130,116 +149,125 @@ export default {
             return el;
         }
 
-        function closeChannel() {
-            if (state.openController !== null) {
+        function closeChannel(sessionId) {
+            const entry = state.channels.get(sessionId);
+            if (entry === undefined)
+                return;
+            state.channels.delete(sessionId);
+            if (entry.controller !== null) {
                 try {
-                    state.openController.abort();
+                    entry.controller.abort();
                 }
                 catch {
                     // already aborted
                 }
-                state.openController = null;
             }
-            if (state.channel !== null) {
+            if (entry.channel !== null) {
                 try {
-                    state.channel.close();
+                    entry.channel.close();
                 }
                 catch {
                     // already closed
                 }
             }
-            state.channel = null;
-            state.channelSessionId = null;
-            state.opening = false;
         }
 
-        function onFrame(frame) {
+        function onFrame(sessionId, frame) {
             if (state.disposed)
                 return;
             if (frame === null || typeof frame !== "object")
                 return;
             if (typeof frame.text !== "string" || frame.text.length > MAX_TEXT_LENGTH)
                 return;
-            state.latest = {
+            state.frames.set(sessionId, {
                 text: frame.text,
                 final: frame.final === true,
                 ts: Date.now(),
-            };
+            });
             clearTimeout(state.hideTimer);
             state.hideTimer = setTimeout(() => {
-                state.latest = null;
                 updatePill();
             }, HIDE_AFTER_MS);
             updatePill();
         }
 
         function ensureChannel(ctx, sessionId) {
-            if (state.channelSessionId === sessionId && (state.channel !== null || state.opening))
-                return;
-            if (state.channelSessionId !== sessionId) {
-                closeChannel();
-                state.channelSessionId = sessionId;
+            let entry = state.channels.get(sessionId);
+            if (entry !== undefined) {
+                entry.lastSeen = Date.now();
+                if (entry.channel !== null || entry.opening)
+                    return;
+            }
+            else {
+                entry = { channel: null, opening: false, controller: null, lastSeen: Date.now() };
+                state.channels.set(sessionId, entry);
             }
             const openChannel = ctx?.peer?.openChannel;
             if (typeof openChannel !== "function")
                 return; // no paired backend available
-            state.opening = true;
+            entry.opening = true;
             const controller = new AbortController();
-            state.openController = controller;
+            entry.controller = controller;
             Promise.resolve()
                 .then(() => openChannel.call(ctx.peer, OP_SUBSCRIBE, { sessionId }, {
-                    signal: controller.signal,
-                    onData: onFrame,
-                }))
+                signal: controller.signal,
+                onData: (frame) => onFrame(sessionId, frame),
+            }))
                 .then((channel) => {
-                    if (state.disposed || state.channelSessionId !== sessionId) {
-                        try {
-                            channel.close();
-                        }
-                        catch {
-                            // already closed
-                        }
-                        return;
+                if (state.disposed || state.channels.get(sessionId) !== entry) {
+                    try {
+                        channel.close();
                     }
-                    state.channel = channel;
-                    state.opening = false;
-                })
+                    catch {
+                        // already closed
+                    }
+                    return;
+                }
+                entry.channel = channel;
+                entry.opening = false;
+            })
                 .catch(() => {
-                    if (state.channelSessionId === sessionId)
-                        state.opening = false;
-                });
+                if (state.channels.get(sessionId) === entry)
+                    entry.opening = false;
+            });
+        }
+
+        // Close channels for rows the app has not rendered for a while
+        // (deleted/archived sessions, scrolled-out virtualized rows).
+        function prune(now) {
+            for (const [sessionId, entry] of state.channels) {
+                if (now - entry.lastSeen > PRUNE_AFTER_MS) {
+                    closeChannel(sessionId);
+                    state.frames.delete(sessionId);
+                }
+            }
         }
 
         function items(ctx) {
             if (state.disposed)
                 return [];
-            const selectedId = ctx?.state?.selectedSession?.id;
-            const sessionId = ctx?.session?.id;
-            if (typeof selectedId !== "string" || sessionId !== selectedId) {
-                // Not the selected session's row. If the selection moved
-                // away from our subscription, release it and clear the pill.
-                if (state.channelSessionId !== null && state.channelSessionId !== selectedId) {
-                    closeChannel();
-                    state.latest = null;
-                    updatePill();
-                }
+            const now = Date.now();
+            prune(now);
+            const session = ctx?.session;
+            if (session === undefined || typeof session.id !== "string")
                 return [];
-            }
-            // Only subscribe when the selected session is hosted in the
+            if (session.archived === true || session.pending === true)
+                return [];
+            // Only subscribe when the row's session is hosted in the
             // workspace the peer is scoped to (the channel backend rejects
             // cross-workspace sessions).
-            const cwd = ctx?.session?.cwd;
+            const cwd = session.cwd;
             const path = ctx?.workspace?.path;
-            if (typeof cwd === "string" && typeof path === "string" && cwd !== path)
+            if (typeof cwd !== "string" || typeof path !== "string" || cwd !== path)
                 return [];
-            ensureChannel(ctx, sessionId);
-            const text = pillText();
-            if (text === "")
+            ensureChannel(ctx, session.id);
+            const frame = freshFrame(session.id, now);
+            if (frame === null)
                 return [];
             return [
                 {
                     type: "text",
-                    text,
+                    text: frame.text,
                     title: "Live gauge: output tokens/s and time to first token",
                 },
             ];
@@ -250,7 +278,9 @@ export default {
                 return;
             state.disposed = true;
             clearTimeout(state.hideTimer);
-            closeChannel();
+            for (const sessionId of [...state.channels.keys()])
+                closeChannel(sessionId);
+            state.frames.clear();
             if (state.observer !== null) {
                 state.observer.disconnect();
                 state.observer = null;
