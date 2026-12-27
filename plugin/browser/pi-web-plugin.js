@@ -24,12 +24,18 @@
  *
  * The pill auto-hides after HIDE_AFTER_MS of frame silence across all
  * sessions (backstop); the extension also emits an explicit clear frame on
- * agent_end. Channels for rows not seen for PRUNE_AFTER_MS are closed.
+ * agent_end. Channels are pruned only once a session has been quiet (no
+ * frames and no row render) for PRUNE_AFTER_MS, so a long-streaming session
+ * keeps its channel even while the sidebar stops re-rendering. A periodic
+ * retry timer re-opens channels whose connect hung or failed, without
+ * waiting for the next render.
  */
 
 const OP_SUBSCRIBE = "gauge-status.subscribe";
 const HIDE_AFTER_MS = 5000;
 const PRUNE_AFTER_MS = 60000;
+const RETRY_INTERVAL_MS = 4000;
+const OPEN_TIMEOUT_MS = 10000;
 const MAX_TEXT_LENGTH = 500;
 
 export default {
@@ -38,11 +44,12 @@ export default {
     activate(context) {
         const state = {
             disposed: false,
-            // sessionId -> { channel, opening, controller, lastSeen }
+            // sessionId -> { channel, opening, controller, lastSeen, ctx, openedAt }
             channels: new Map(),
             // sessionId -> { text, final, ts }
             frames: new Map(),
             hideTimer: 0,
+            retryTimer: 0,
             pillEl: null,
             pillBar: null,
             observer: null,
@@ -191,21 +198,24 @@ export default {
             updatePill();
         }
 
-        function ensureChannel(ctx, sessionId) {
+        function ensureChannel(ctx, sessionId, touch = true) {
             let entry = state.channels.get(sessionId);
             if (entry !== undefined) {
-                entry.lastSeen = Date.now();
+                if (touch)
+                    entry.lastSeen = Date.now();
+                entry.ctx = ctx;
                 if (entry.channel !== null || entry.opening)
                     return;
             }
             else {
-                entry = { channel: null, opening: false, controller: null, lastSeen: Date.now() };
+                entry = { channel: null, opening: false, controller: null, lastSeen: Date.now(), ctx, openedAt: 0 };
                 state.channels.set(sessionId, entry);
             }
             const openChannel = ctx?.peer?.openChannel;
             if (typeof openChannel !== "function")
                 return; // no paired backend available
             entry.opening = true;
+            entry.openedAt = Date.now();
             const controller = new AbortController();
             entry.controller = controller;
             Promise.resolve()
@@ -232,14 +242,48 @@ export default {
             });
         }
 
-        // Close channels for rows the app has not rendered for a while
-        // (deleted/archived sessions, scrolled-out virtualized rows).
+        // Close channels for sessions that have been quiet for a while: no
+        // frame and no row render for PRUNE_AFTER_MS (deleted/archived
+        // sessions, scrolled-out virtualized rows). A session that is still
+        // streaming keeps producing frames, which refreshes lastActivity, so
+        // its channel survives even when the sidebar stops re-rendering.
         function prune(now) {
             for (const [sessionId, entry] of state.channels) {
-                if (now - entry.lastSeen > PRUNE_AFTER_MS) {
+                const frame = state.frames.get(sessionId);
+                const lastActivity = Math.max(entry.lastSeen, frame === undefined ? 0 : frame.ts);
+                if (now - lastActivity > PRUNE_AFTER_MS) {
                     closeChannel(sessionId);
                     state.frames.delete(sessionId);
                 }
+            }
+        }
+
+        // Re-open channels whose connect hung or failed. Runs on a timer so
+        // recovery does not depend on the app re-rendering the row. Does not
+        // refresh lastSeen, so genuinely gone sessions still get pruned.
+        function retryChannels() {
+            if (state.disposed)
+                return;
+            const now = Date.now();
+            for (const [sessionId, entry] of state.channels) {
+                if (entry.channel !== null)
+                    continue;
+                if (entry.opening) {
+                    if (now - entry.openedAt > OPEN_TIMEOUT_MS) {
+                        entry.opening = false;
+                        if (entry.controller !== null) {
+                            try {
+                                entry.controller.abort();
+                            }
+                            catch {
+                                // already aborted
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if (entry.ctx !== null && entry.ctx !== undefined)
+                    ensureChannel(entry.ctx, sessionId, false);
             }
         }
 
@@ -278,6 +322,7 @@ export default {
                 return;
             state.disposed = true;
             clearTimeout(state.hideTimer);
+            clearInterval(state.retryTimer);
             for (const sessionId of [...state.channels.keys()])
                 closeChannel(sessionId);
             state.frames.clear();
@@ -296,6 +341,8 @@ export default {
             }
             state.pillBar = null;
         }
+
+        state.retryTimer = setInterval(retryChannels, RETRY_INTERVAL_MS);
 
         context.lifetimeSignal.addEventListener("abort", dispose, { once: true });
 
